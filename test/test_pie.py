@@ -1,12 +1,47 @@
+import json
 import unittest
 from unittest.mock import patch
 
 from pyecharts import options as opts
-from pyecharts.charts import Bar, Pie
+from pyecharts.charts import Bar, Grid, Line, Pie, Timeline
 from pyecharts.faker import Faker
 
 
 class TestPieChart(unittest.TestCase):
+    def test_pie_shows_items_added_before_rendering(self):
+        items = [opts.PieItem("A", 1)]
+        chart = Pie().add("a", items)
+        items.append(opts.PieItem("B", 2))
+        data = json.loads(chart.dump_options())["series"][0]["data"]
+        self.assertEqual(["A", "B"], [item["name"] for item in data])
+
+    def test_pie_does_not_change_the_given_pairs(self):
+        pairs = [("A", 1), opts.PieItem("B", 2)]
+        before = list(pairs)
+        Pie().add("a", pairs)
+        self.assertEqual(before, pairs)
+
+    def test_pie_dict_items(self):
+        item = {"name": "A", "value": 1, "itemStyle": {"color": "red"}}
+        chart = Pie().add("a", [item, ("B", 2), opts.PieItem("C", 3)])
+        data = json.loads(chart.dump_options())["series"][0]["data"]
+        self.assertEqual([item, {"name": "B", "value": 2}], data[:2])
+        self.assertEqual(["A", "B", "C"], chart.options["legend"][0]["data"])
+        self.assertEqual("C", data[2]["name"])
+
+    def test_duplicate_legend_names_keep_first_position(self):
+        entries = ["A", "A", "a", "B"]
+        chart = Pie().set_global_opts(legend_opts={"data": entries})
+        chart.add("next", [("A", 1), ("a", 2), ("C", 3), ("C", 4)])
+        self.assertEqual(chart.options["legend"][0]["data"], ["A", "a", "B", "C"])
+        self.assertEqual(entries, ["A", "A", "a", "B"])
+
+    def test_custom_legend_entries(self):
+        entries = [{"name": "A", "icon": "circle"}, "B"]
+        chart = Pie().set_global_opts(legend_opts={"data": entries})
+        chart.add("next", [("A", 1), ("C", 2), ("C", 3)])
+        self.assertEqual(chart.options["legend"][0]["data"], entries + ["C"])
+
     @patch("pyecharts.render.engine.write_utf8_html_file")
     def test_pie_base(self, fake_writer):
         c = (
@@ -74,7 +109,7 @@ class TestPieChart(unittest.TestCase):
                     .add("Sales", [], encode=encode)
                 )
                 options = chart.get_options()
-                self.assertNotIn("data", options["legend"][0])
+                self.assertEqual(options["legend"][0]["data"], ["North", "South"])
                 self.assertEqual(options["dataset"][0]["source"], source)
                 self.assertEqual(options["series"][0]["encode"], encode)
 
@@ -97,11 +132,89 @@ class TestPieChart(unittest.TestCase):
         bar = Bar().add_dataset(source=source).add_yaxis("Total", [])
         bar.overlap(pie).add_yaxis("Other", [])
         self.assertEqual(len(bar.options["series"]), 3)
-        self.assertNotIn("data", bar.get_options()["legend"][0])
+        self.assertEqual(
+            bar.get_options()["legend"][0]["data"], ["Total", "North", "South", "Other"]
+        )
 
         bar = Bar().add_dataset(source=source).add_yaxis("Total", [])
         bar.set_global_opts(legend_opts={"data": ["Total"]}).overlap(pie)
-        self.assertEqual(bar.get_options()["legend"][0]["data"], ["Total"])
+        self.assertEqual(
+            bar.get_options()["legend"][0]["data"], ["Total", "North", "South"]
+        )
+
+    def test_dataset_grid_keeps_legend_scope(self):
+        source = [["region", "sales"], ["North", 8], ["South", 11]]
+        bar = Bar().add_xaxis(["North", "South"]).add_yaxis("Total", [8, 11])
+        pie = (
+            Pie()
+            .add_dataset(source=source)
+            .add("Sales", [], encode={"itemName": "region", "value": "sales"})
+        )
+        for first, second, expected in ((bar, pie, [["Total"], ["North", "South"]]),):
+            with self.subTest(expected=expected):
+                grid = Grid().add(first, opts.GridOpts()).add(second, opts.GridOpts())
+                self.assertEqual(
+                    [x["data"] for x in grid.get_options()["legend"]], expected
+                )
+
+    def test_dataset_timeline_legend_frames(self):
+        source = [["region", "sales"], ["North", 8], ["South", 11]]
+
+        def pie():
+            return (
+                Pie()
+                .add_dataset(source=source)
+                .add("Sales", [], encode={"itemName": "region", "value": "sales"})
+            )
+
+        explicit = pie().set_global_opts(legend_opts={"data": ["North"]})
+        inferred = pie()
+        for first, second, expected in (
+            (explicit, inferred, [["North"], ["North", "South"]]),
+            (inferred, explicit, [["North", "South"], ["North"]]),
+        ):
+            timeline = Timeline().add(first, "0").add(second, "1")
+            frames = json.loads(timeline.dump_options())["options"]
+            self.assertEqual([f["legend"][0]["data"] for f in frames], expected)
+
+    def test_dataset_overlap_keeps_later_custom_legend_entries(self):
+        source = [["region", "sales"], ["North", 8], ["South", 11]]
+        bar = Bar().add_xaxis(["North", "South"]).add_yaxis("Total", [8, 11])
+        pie = (
+            Pie()
+            .add_dataset(source=source)
+            .add("Sales", [], encode={"itemName": "region", "value": "sales"})
+        )
+        custom = {"name": "Forecast", "icon": "rect", "textStyle": {"color": "red"}}
+        line = Line().add_xaxis(["North", "South"]).add_yaxis("Forecast", [3, 4])
+        line.set_global_opts(legend_opts={"data": [custom]})
+        bar.overlap(pie).overlap(line)
+        self.assertEqual(
+            bar.get_options()["legend"][0]["data"],
+            ["Total", "North", "South", custom],
+        )
+
+    def test_dataset_unknown_names_do_not_leak_into_grid(self):
+        pie = (
+            Pie()
+            .add_dataset(
+                source=[
+                    ["region", "segment", "value"],
+                    ["North", "X", 8],
+                    ["South", "Y", 11],
+                ]
+            )
+            .add("dynamic", [])
+        )
+        self.assertNotIn("data", pie.options["legend"][0])
+        bar = Bar().add_xaxis(["North"]).add_yaxis("Total", [8])
+        grid = Grid().add(bar, opts.GridOpts()).add(pie, opts.GridOpts())
+        self.assertEqual(
+            [x["data"] for x in grid.get_options()["legend"]], [["Total"], []]
+        )
+        self.assertNotIn("data", pie.options["legend"][0])
+        timeline = Timeline().add(pie, "0")
+        self.assertIn('"data": null', timeline.dump_options())
 
     @patch("pyecharts.render.engine.write_utf8_html_file")
     def test_pie_dataset(self, fake_writer):

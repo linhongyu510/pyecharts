@@ -15,7 +15,7 @@ class Calendar(Chart):
 
     def __init__(
         self,
-        init_opts: types.Init = opts.InitOpts(),
+        init_opts: types.Optional[types.Init] = None,
         render_opts: types.RenderInit = opts.RenderOpts(),
     ):
         super().__init__(init_opts=init_opts, render_opts=render_opts)
@@ -36,10 +36,11 @@ class Calendar(Chart):
         **other_calendar_opts,
     ):
         if calendar_opts:
-            if self.options.get("calendar"):
-                self.options.get("calendar").append(calendar_opts)
-            else:
-                self.options.update(calendar=[calendar_opts])
+            if not self.options.get("calendar"):
+                self.options["calendar"] = []
+            self.options["calendar"].extend(
+                calendar_opts if isinstance(calendar_opts, list) else [calendar_opts]
+            )
 
         if visualmap_opts:
             self.options.update(visualMap=visualmap_opts)

@@ -1,14 +1,125 @@
+from itertools import chain
+from numbers import Real
+
 from .. import options as opts
 from .. import types
 from ..charts.base import Base
 from ..globals import RenderType, ThemeType, ToolTipFormatterType
+from ..options.series_options import BasicOpts
 from ..types import Optional, Sequence
+
+
+def _dataset_id(value) -> Optional[str]:
+    # ECharts compares IDs as strings, and JavaScript writes 7.0 as "7"
+    if isinstance(value, Real) and value == value // 1:
+        value = int(value)
+    return None if value is None else str(value)
+
+
+def _merge_datasets(options: dict, chart_options: dict, series: list):
+    """
+    Add the datasets of a chart to the options of the chart or Grid it is put in.
+
+    Args:
+        options (dict): Options of the combined chart, updated in place.
+        chart_options (dict): Options of the added chart, left unchanged.
+        series (list): Copies of the series of the added chart, updated in place.
+
+    A reference to an ID means the dataset of the added chart, if it has one with
+    this ID, and otherwise the one of the combined chart. ECharts doesn't allow
+    duplicate IDs, so an added dataset loses an ID that is already in use, and the
+    references to it use the index instead.
+    """
+
+    def as_list(datasets) -> list:
+        if datasets is None:
+            return []
+        return [datasets] if isinstance(datasets, dict) else list(datasets)
+
+    def is_empty(dataset: dict) -> bool:
+        # add_dataset() without data only says that the data is in another chart
+        keys = (
+            "source",
+            "transform",
+            "fromDatasetIndex",
+            "fromDatasetId",
+            "fromTransformResult",
+        )
+        return all(dataset.get(key) is None for key in keys)
+
+    datasets = as_list(chart_options.get("dataset"))
+    if all(is_empty(dataset) for dataset in datasets):
+        return
+
+    current = as_list(options.get("dataset"))
+    offset = len(current)
+    used_ids = {_dataset_id(dataset.get("id")) for dataset in current} - {None}
+    # New index of the datasets that lose their ID
+    replaced_ids = {}
+    for i, dataset in enumerate(datasets):
+        dataset_id = _dataset_id(dataset.get("id"))
+        if dataset_id in used_ids and not is_empty(dataset):
+            replaced_ids.setdefault(dataset_id, i + offset)
+
+    def move(item: dict, index_key: str, id_key: str):
+        # ECharts prefers the index to the ID, and uses the first dataset without both
+        index = item.get(index_key)
+        dataset_id = _dataset_id(item.get(id_key))
+        if index is None and dataset_id is not None:
+            if dataset_id in replaced_ids:
+                item[index_key] = replaced_ids[dataset_id]
+                item[id_key] = None
+            return
+        index = index or 0
+        # Any other index already refers to a dataset of the combined chart
+        if index in range(len(datasets)) and not is_empty(datasets[int(index)]):
+            item[index_key] = index + offset
+
+    merged = [dict(dataset) for dataset in datasets]
+    if offset:
+        for dataset in merged:
+            if _dataset_id(dataset.get("id")) in used_ids:
+                dataset["id"] = None
+            if any(
+                dataset.get(key) is not None
+                for key in (
+                    "transform",
+                    "fromDatasetIndex",
+                    "fromDatasetId",
+                    "fromTransformResult",
+                )
+            ):
+                move(dataset, "fromDatasetIndex", "fromDatasetId")
+        for item in series:
+            if item.get("data") is None:
+                move(item, "datasetIndex", "datasetId")
+    options["dataset"] = current + merged
+
+
+def _name_value_items(data_pair: Sequence) -> Sequence:
+    """
+    Turn (name, value) pairs into items. Items and dicts stay as they are.
+
+    A sequence without any pairs is returned itself and not copied, so that items
+    added to it before rendering are shown.
+    """
+    if isinstance(data_pair, Sequence) and len(data_pair) > 0:
+        if all(isinstance(item, (BasicOpts, dict)) for item in data_pair):
+            return data_pair
+
+    items = []
+    for item in data_pair:
+        if not isinstance(item, (BasicOpts, dict)):
+            name, value = item
+            item = {"name": name, "value": value}
+        items.append(item)
+    return items
 
 
 class Chart(Base):
     def __init__(
         self,
-        init_opts: types.Init = opts.InitOpts(),
+        init_opts: types.Optional[types.Init] = None,
         render_opts: types.RenderInit = opts.RenderOpts(),
     ):
         if isinstance(init_opts, dict):
@@ -57,7 +168,7 @@ class Chart(Base):
         markpoint_opts: types.MarkPoint = None,
         markline_opts: types.MarkLine = None,
         markarea_opts: types.MarkArea = None,
-        effect_opts: types.Effect = opts.EffectOpts(),
+        effect_opts: types.Effect = None,
         tooltip_opts: types.Tooltip = None,
         itemstyle_opts: types.ItemStyle = None,
         **kwargs,
@@ -109,6 +220,16 @@ class Chart(Base):
     def _use_auto_legend(self):
         if not self._has_explicit_legend_data:
             self.options["legend"][0].pop("data", None)
+
+    def _extend_unique_legend(self, names):
+        legend = self.options["legend"][0]
+        if "data" not in legend:
+            return
+        entries = {}
+        for item in chain(legend["data"], names):
+            name = item.get("name") if isinstance(item, dict) else item
+            entries.setdefault(name, item)
+        legend["data"] = list(entries.values())
 
     def _append_color(self, color: Optional[str]):
         if color:
@@ -215,7 +336,7 @@ class Chart(Base):
 class RectChart(Chart):
     def __init__(
         self,
-        init_opts: types.Init = opts.InitOpts(),
+        init_opts: types.Optional[types.Init] = None,
         render_opts: types.RenderInit = opts.RenderOpts(),
     ):
         super().__init__(init_opts=init_opts, render_opts=render_opts)
@@ -253,29 +374,30 @@ class RectChart(Chart):
 
         legend = self.options["legend"][0]
         other = chart.options["legend"][0]
-        # An explicit list of series names would hide dataset-backed pie slices.
-        if "data" not in other:
-            self._use_auto_legend()
-        elif "data" in legend:
-            legend["data"].extend(other["data"])
+        # Automatic legend inference spans the whole combined chart. Keep
+        # known entries, including their custom styles; dynamic datasets need
+        # explicit legend names when composed with other charts.
+        if "data" in other:
+            legend.setdefault("data", []).extend(other["data"])
         if legend.get("selected") is not None:
             legend["selected"].update(other.get("selected"))
         x_axes = self.options.get("xAxis") or []
-        series = self.options.get("series")
-        for item in chart.options.get("series"):
+        # Keep set_series_opts() local to this chart without copying the data.
+        series = [item.copy() for item in chart.options.get("series")]
+        for item in series:
             data = item.get("data")
             if isinstance(data, _IndexedScatterData):
-                item = item.copy()
                 item["data"] = data.for_axes(
                     x_axes, item.get("xAxisIndex"), item.get("xAxisId")
                 )
-            series.append(item)
+        _merge_datasets(self.options, chart.options, series)
+        self.options.get("series").extend(series)
         self.js_dependencies.add(*chart.js_dependencies.items)
         # to merge colors of chart
         chart_colors = chart.options.get("color")
         if self.options.get("color") is None:
             if chart_colors:
-                self.options.update(color=chart_colors)
+                self.options.update(color=list(chart_colors))
         else:
             if chart_colors:
                 self.options.get("color").extend(chart_colors)
@@ -289,7 +411,7 @@ class Chart3D(Chart):
 
     def __init__(
         self,
-        init_opts: types.Init = opts.InitOpts(),
+        init_opts: types.Optional[types.Init] = None,
         render_opts: types.RenderInit = opts.RenderOpts(),
     ):
         super().__init__(init_opts, render_opts)

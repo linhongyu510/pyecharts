@@ -11,7 +11,7 @@ from ...globals import ChartType
 class GeoChartBase(Chart):
     def __init__(
         self,
-        init_opts: types.Init = opts.InitOpts(),
+        init_opts: types.Optional[types.Init] = None,
         render_opts: types.RenderInit = opts.RenderOpts(),
     ):
         super().__init__(init_opts=init_opts, render_opts=render_opts)
@@ -71,7 +71,7 @@ class GeoChartBase(Chart):
         data = self._feed_data(data_pair, type_) if data_pair else data_pair
 
         self._append_color(color)
-        if type_ != ChartType.PIE or data:
+        if type_ != ChartType.PIE:
             self._append_legend(series_name)
 
         if type_ == ChartType.SCATTER:
@@ -209,11 +209,15 @@ class GeoChartBase(Chart):
                     "radius": radius,
                 }
             )
-            # Legend (hard code here)
-            legend = self.options.get("legend")[0]
-            pie_series_name = [d.get("name") for d in data]
-            if len(legend.get("data")) < len(pie_series_name):
-                legend["data"] = pie_series_name
+            legend_names = {
+                entry.get("name") if isinstance(entry, dict) else entry
+                for entry in self.options["legend"][0]["data"]
+            }
+            for item in data:
+                name = item.get("name")
+                if name is not None and name not in legend_names:
+                    self._append_legend(name)
+                    legend_names.add(name)
 
         return self
 
@@ -227,7 +231,7 @@ class Geo(GeoChartBase):
 
     def __init__(
         self,
-        init_opts: types.Init = opts.InitOpts(),
+        init_opts: types.Optional[types.Init] = None,
         is_ignore_nonexistent_coord: bool = False,
         render_opts: types.RenderInit = opts.RenderOpts(),
     ):
@@ -256,8 +260,10 @@ class Geo(GeoChartBase):
         for n, v in data_pair:
             try:
                 if type_ == ChartType.LINES:
-                    f, t = self.get_coordinate(n), self.get_coordinate(v)
-                    result.append({"name": "{}->{}".format(n, v), "coords": [f, t]})
+                    coords = [self.get_coordinate(n), self.get_coordinate(v)]
+                    if None in coords:
+                        raise TypeError("No coordinates for one end of the line")
+                    result.append({"name": "{}->{}".format(n, v), "coords": coords})
                 else:
                     lng, lat = self.get_coordinate(n)
                     result.append({"name": n, "value": [lng, lat, v]})
